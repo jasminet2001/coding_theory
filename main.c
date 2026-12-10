@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <time.h>
 #include "finite_field_arithmetic.h"
 
 /* Evaluates W(x) = w[0] + w[1]*x + ... + w[n-1]*x^(n-1) mod p */
@@ -205,6 +206,213 @@ void rs_decode_wb(const ff_elem *y, int N, const ff_elem *a, int n, uint32_t p, 
 }
 
 // Task 4.2:
+/* In-place iterative radix-2 Cooley-Tukey FFT for N = 2^k */
+void fft_inplace(ff_elem *v, int N, ff_elem root, uint32_t p)
+{
+    /* 1. Bit-reversal permutation */
+    for (int i = 1, j = 0; i < N; i++)
+    {
+        int bit = N >> 1;
+        for (; j & bit; bit >>= 1)
+        {
+            j ^= bit;
+        }
+        j ^= bit;
+        if (i < j)
+        {
+            ff_elem tmp = v[i];
+            v[i] = v[j];
+            v[j] = tmp;
+        }
+    }
+
+    /* 2. Butterfly stages */
+    for (int len = 2; len <= N; len <<= 1)
+    {
+        ff_elem wlen = ff_pow(root, (uint64_t)(N / len), p);
+        for (int i = 0; i < N; i += len)
+        {
+            ff_elem w = 1;
+            int half = len >> 1;
+            for (int j = 0; j < half; j++)
+            {
+                ff_elem u = v[i + j];
+                ff_elem t = ff_mul(v[i + j + half], w, p);
+                v[i + j] = ff_add(u, t, p);
+                v[i + j + half] = ff_add(u, ff_neg(t, p), p);
+                w = ff_mul(w, wlen, p);
+            }
+        }
+    }
+}
+
+/* Forward DFT: out = Omega_alpha * in */
+void dft(const ff_elem *in, int N, ff_elem alpha, uint32_t p, ff_elem *out)
+{
+    for (int i = 0; i < N; i++)
+        out[i] = in[i];
+    fft_inplace(out, N, alpha, p);
+}
+
+/* Task 4.2: Inverse DFT: out = Omega_alpha^(-1) * in */
+void idft(const ff_elem *in, int N, ff_elem alpha, uint32_t p, ff_elem *out)
+{
+    for (int i = 0; i < N; i++)
+        out[i] = in[i];
+    ff_elem inv_alpha = ff_inv(alpha, p);
+    fft_inplace(out, N, inv_alpha, p);
+
+    ff_elem inv_N = ff_inv(N, p);
+    for (int i = 0; i < N; i++)
+    {
+        out[i] = ff_mul(out[i], inv_N, p);
+    }
+}
+
+// Task 4.3:
+/* Optional Task 4.3: Fast encoding using forward DFT */
+void rs_encode_fft(const ff_elem *w, int n, int N, ff_elem alpha, uint32_t p, ff_elem *c)
+{
+    ff_elem *w_pad = calloc((size_t)N, sizeof(ff_elem));
+    for (int i = 0; i < n; i++)
+        w_pad[i] = w[i];
+    dft(w_pad, N, alpha, p, c);
+    free(w_pad);
+}
+
+/* Task 4.3: Fast Welch-Berlekamp decoder using Cooley-Tukey FFT */
+void rs_decode_wb_fft(const ff_elem *y, int N, int n, ff_elem alpha, uint32_t p, ff_elem *w)
+{
+    int e = (N - n) / 2;
+    int lenG = n + e;
+    int bot_rows = N - lenG;
+
+    /* 1. Compute y_hat = Omega_alpha^(-1) * y */
+    ff_elem *y_hat = malloc((size_t)N * sizeof(ff_elem));
+    idft(y, N, alpha, p, y_hat);
+
+    /* 2. Build the small (bot_rows x e) bottom-right system for E */
+    ff_elem *B_bot = malloc((size_t)bot_rows * e * sizeof(ff_elem));
+    ff_elem *b_bot = malloc((size_t)bot_rows * sizeof(ff_elem));
+    ff_elem *E_coeffs = malloc((size_t)e * sizeof(ff_elem));
+
+    for (int r = 0; r < bot_rows; r++)
+    {
+        int m = lenG + r;
+        for (int k = 0; k < e; k++)
+        {
+            B_bot[r * e + k] = ff_neg(y_hat[(m - k + N) % N], p);
+        }
+        b_bot[r] = y_hat[(m - e + N) % N];
+    }
+
+    /* 3. Solve the small system for e_0 .. e_{e-1} */
+    solve_linear_system(B_bot, b_bot, bot_rows, e, p, E_coeffs);
+
+    /* 4. Recover G via G(alpha^i) = y_i * E(alpha^i) using FFT */
+    ff_elem *E_pad = calloc((size_t)N, sizeof(ff_elem));
+    ff_elem *E_eval = malloc((size_t)N * sizeof(ff_elem));
+    ff_elem *G_eval = malloc((size_t)N * sizeof(ff_elem));
+    ff_elem *G = malloc((size_t)N * sizeof(ff_elem));
+
+    for (int k = 0; k < e; k++)
+        E_pad[k] = E_coeffs[k];
+    E_pad[e] = 1; /* E is monic of degree e */
+
+    dft(E_pad, N, alpha, p, E_eval);
+    for (int i = 0; i < N; i++)
+    {
+        G_eval[i] = ff_mul(y[i], E_eval[i], p);
+    }
+    idft(G_eval, N, alpha, p, G);
+
+    /* 5. Recover W = G / E */
+    poly_div(G, lenG, E_pad, e + 1, p, w);
+
+    free(G);
+    free(G_eval);
+    free(E_eval);
+    free(E_pad);
+    free(E_coeffs);
+    free(b_bot);
+    free(B_bot);
+    free(y_hat);
+}
+
+// Benchmarks:
+void run_benchmark(int N, int n, ff_elem alpha, int run_naive)
+{
+    uint32_t p = (uint32_t)(N + 1);
+    int e = (N - n) / 2;
+
+    ff_elem *a = malloc((size_t)N * sizeof(ff_elem));
+    ff_elem *w = malloc((size_t)n * sizeof(ff_elem));
+    ff_elem *c = malloc((size_t)N * sizeof(ff_elem));
+    ff_elem *y = malloc((size_t)N * sizeof(ff_elem));
+    ff_elem *w_rec = malloc((size_t)n * sizeof(ff_elem));
+
+    /* Evaluation points a[i] = alpha^i mod p */
+    a[0] = 1;
+    for (int i = 1; i < N; i++)
+        a[i] = ff_mul(a[i - 1], alpha, p);
+
+    /* Random message */
+    for (int i = 0; i < n; i++)
+        w[i] = (ff_elem)(rand() % p);
+
+    /* Encode using FFT */
+    rs_encode_fft(w, n, N, alpha, p, c);
+    for (int i = 0; i < N; i++)
+        y[i] = c[i];
+
+    /* Introduce up to e random errors */
+    for (int k = 0; k < e; k++)
+    {
+        int pos = rand() % N;
+        ff_elem err = (ff_elem)(1 + (rand() % (p - 1)));
+        y[pos] = ff_add(y[pos], err, p);
+    }
+
+    printf("=== N = %d, n = %d, p = %u, alpha = %u (max errors e = %d) ===\n",
+           N, n, p, alpha, e);
+
+    /* Benchmark Task 3 (Naive Welch-Berlekamp) */
+    if (run_naive)
+    {
+        clock_t t0 = clock();
+        rs_decode_wb(y, N, a, n, p, w_rec);
+        clock_t t1 = clock();
+
+        int ok = 1;
+        for (int i = 0; i < n; i++)
+            if (w_rec[i] != w[i])
+                ok = 0;
+        double ms = 1000.0 * (double)(t1 - t0) / CLOCKS_PER_SEC;
+        printf("  Task 3 (Naive WB):  %8.3f ms  [%s]\n", ms, ok ? "PASS" : "FAIL");
+    }
+    else
+    {
+        printf("  Task 3 (Naive WB):  SKIPPED (matrix > 17 GB)\n");
+    }
+
+    /* Benchmark Task 4.3 (FFT Welch-Berlekamp) */
+    clock_t t0 = clock();
+    rs_decode_wb_fft(y, N, n, alpha, p, w_rec);
+    clock_t t1 = clock();
+
+    int ok = 1;
+    for (int i = 0; i < n; i++)
+        if (w_rec[i] != w[i])
+            ok = 0;
+    double ms = 1000.0 * (double)(t1 - t0) / CLOCKS_PER_SEC;
+    printf("  Task 4.3 (FFT WB):  %8.3f ms  [%s]\n\n", ms, ok ? "PASS" : "FAIL");
+
+    free(w_rec);
+    free(y);
+    free(c);
+    free(w);
+    free(a);
+}
 
 int main(void)
 {
@@ -231,54 +439,59 @@ int main(void)
     // printf("Recovered: %u %u\n", w_rec[0], w_rec[1]);
 
     // Test for task 3.3:
-    uint32_t p = 17;
-    int N = 16, n = 8;
-    ff_elem alpha = 3;
+    /*     uint32_t p = 17;
+        int N = 16, n = 8;
+        ff_elem alpha = 3;
 
-    ff_elem a[16], c[16], y[16], w_rec[8];
-    ff_elem w[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        ff_elem a[16], c[16], y[16], w_rec[8];
+        ff_elem w[8] = {1, 2, 3, 4, 5, 6, 7, 8}; */
 
     /* Setting a[i] = alpha^i mod p */
-    a[0] = 1;
-    for (int i = 1; i < N; i++)
-        a[i] = ff_mul(a[i - 1], alpha, p);
+    /*     a[0] = 1;
+        for (int i = 1; i < N; i++)
+            a[i] = ff_mul(a[i - 1], alpha, p); */
 
     /* Encode */
-    rs_encode(w, n, a, N, p, c);
-    for (int i = 0; i < N; i++)
-        y[i] = c[i];
-
+    /*     rs_encode(w, n, a, N, p, c);
+        for (int i = 0; i < N; i++)
+            y[i] = c[i];
+     */
     /* 4 errors (the maximum possible for N=16, n=8) */
-    y[2] = ff_add(y[2], 5, p);
-    y[5] = ff_add(y[5], 11, p);
-    y[10] = ff_add(y[10], 3, p);
-    y[15] = ff_add(y[15], 9, p);
+    /*     y[2] = ff_add(y[2], 5, p);
+        y[5] = ff_add(y[5], 11, p);
+        y[10] = ff_add(y[10], 3, p);
+        y[15] = ff_add(y[15], 9, p); */
 
     /* Decode */
-    rs_decode_wb(y, N, a, n, p, w_rec);
+    /*    rs_decode_wb(y, N, a, n, p, w_rec); */
 
     /* Print clean codeword vs. corrupted received vector */
-    printf("Clean c:   ");
-    for (int i = 0; i < N; i++)
-        printf("%2u ", c[i]);
-    printf("\nCorrupt y: ");
-    for (int i = 0; i < N; i++)
-    {
-        if (y[i] != c[i])
-            printf("%2u*", y[i]); /* Mark corrupted positions */
-        else
-            printf("%2u ", y[i]);
-    }
-    printf("\n\n");
+    /*     printf("Clean c:   ");
+        for (int i = 0; i < N; i++)
+            printf("%2u ", c[i]);
+        printf("\nCorrupt y: ");
+        for (int i = 0; i < N; i++)
+        {
+            if (y[i] != c[i])
+                printf("%2u*", y[i]);  // Mark corrupted positions
+            else
+                printf("%2u ", y[i]);
+        }
+        printf("\n\n"); */
 
     /* Print original vs. recovered message */
-    printf("Original:  ");
-    for (int i = 0; i < n; i++)
-        printf("%u ", w[i]);
-    printf("\nRecovered: ");
-    for (int i = 0; i < n; i++)
-        printf("%u ", w_rec[i]);
-    printf("\n");
+    /*     printf("Original:  ");
+        for (int i = 0; i < n; i++)
+            printf("%u ", w[i]);
+        printf("\nRecovered: ");
+        for (int i = 0; i < n; i++)
+            printf("%u ", w_rec[i]);
+        printf("\n"); */
 
+    // Task 4 Benchmark"
+    srand(42);
+    run_benchmark(16, 8, 3, 1);
+    run_benchmark(256, 64, 3, 1);
+    run_benchmark(65536, 64512, 3, 0);
     return 0;
 }
