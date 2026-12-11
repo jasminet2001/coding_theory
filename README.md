@@ -31,3 +31,7 @@ Procedures for encoding and decoding together form a code.
 make
 ./main
 ```
+
+## Notes
+
+An AI assistant was used as a supplementary tool for debugging and clarifying theoretical concepts during development.
